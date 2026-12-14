@@ -97,7 +97,10 @@ class FFmpegVideoDecoder : public IFFmpegVideoDecoder {
     ::VideoDecoder m_switch2_decoder {};
     bool m_switch2_hw_enabled = false;
     bool m_switch2_hw_ready = false;
+    bool m_switch2_use_block_linear = false;
+    bool m_switch2_tried_block_linear = false;
     std::vector<uint8_t> m_switch2_codec_config;
+    std::vector<uint8_t> m_switch2_vcl_buf;
     int64_t m_switch2_frame_index = 0;
     int m_switch2_width = 1920;
     int m_switch2_height = 1080;

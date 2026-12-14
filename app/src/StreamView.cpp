@@ -539,7 +539,17 @@ void StreamView::draw(NVGcontext* vg, float x, float y, float width, float heigh
     const int64_t video_target = session_ ? session_->video_target_rtp_timestamp() : AV_NOPTS_VALUE;
     AVFrameHolder::instance().get([this, vg, width, height, &got_frame](AVFrame* frame, uint64_t generation, bool reused) {
         if (session_) {
+#ifdef __SWITCH2__
+            const int draw_w = brls::Application::windowWidth > 0
+                ? static_cast<int>(brls::Application::windowWidth)
+                : static_cast<int>(width);
+            const int draw_h = brls::Application::windowHeight > 0
+                ? static_cast<int>(brls::Application::windowHeight)
+                : static_cast<int>(height);
+            session_->draw(vg, draw_w, draw_h, frame, generation);
+#else
             session_->draw(vg, width, height, frame, generation);
+#endif
             got_frame = true;
         }
     }, video_target);

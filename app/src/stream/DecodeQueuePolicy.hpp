@@ -38,12 +38,22 @@ constexpr std::size_t MaximumDecodeUnitBytes()
 
 constexpr std::size_t ReadyFrameQueueCapacity()
 {
+#ifdef __SWITCH2__
+    // On Switch 2 GSV1 hardware decode (p95 ~4 ms), allow 2 slots to absorb
+    // jitter bursts without micro-stutter while keeping StartupReadyFrameDepth=1.
+    return 2;
+#else
     return 3;
+#endif
 }
 
 constexpr std::size_t StartupReadyFrameDepth()
 {
+#ifdef __SWITCH2__
+    return 1;
+#else
     return 2;
+#endif
 }
 
 // A ready frame older than this is only discarded when a newer frame is
@@ -51,10 +61,14 @@ constexpr std::size_t StartupReadyFrameDepth()
 // the rare post-stall backlog seen in hardware traces.
 constexpr int MaximumReadyFrameAgeMs()
 {
+#ifdef __SWITCH2__
+    return 20;
+#else
     // At 60 FPS, keeping a decoded frame for more than about three refreshes
     // only adds visible input lag. Drop it when a newer complete picture is
     // already available; the single-frame path is still never discarded.
     return 50;
+#endif
 }
 
 // Wait only when the ready queue is empty. This adaptive micro-reserve catches

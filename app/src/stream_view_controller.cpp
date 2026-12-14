@@ -12,7 +12,11 @@ namespace
 
 void ApplyRadialDeadzone(float& x, float& y)
 {
+#ifdef __SWITCH2__
+    constexpr float deadzone = 0.05f;
+#else
     constexpr float deadzone = 0.12f;
+#endif
     const float magnitude = std::sqrt(x * x + y * y);
     if (magnitude <= deadzone)
     {

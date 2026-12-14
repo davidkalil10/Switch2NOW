@@ -8,6 +8,7 @@
 #include "../../video_quality_policy.hpp"
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <sstream>
 extern "C" {
@@ -281,6 +282,43 @@ bool extract_sps_pps(const uint8_t* data, size_t size,
     return true;
 }
 
+void extract_vcl_nals(const uint8_t* data, size_t size, std::vector<uint8_t>& out) {
+    out.clear();
+    out.reserve(size);
+    size_t i = 0;
+    while (i + 3 <= size) {
+        size_t sc_len = 0;
+        if (i + 4 <= size && data[i] == 0 && data[i + 1] == 0 &&
+            data[i + 2] == 0 && data[i + 3] == 1) {
+            sc_len = 4;
+        } else if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) {
+            sc_len = 3;
+        } else {
+            ++i;
+            continue;
+        }
+
+        const size_t nal_start = i + sc_len;
+        size_t nal_end = size;
+        for (size_t j = nal_start; j + 3 <= size; ++j) {
+            if (data[j] == 0 && data[j + 1] == 0 &&
+                (data[j + 2] == 1 ||
+                 (j + 4 <= size && data[j + 2] == 0 && data[j + 3] == 1))) {
+                nal_end = j;
+                break;
+            }
+        }
+        if (nal_end > nal_start) {
+            const uint8_t nal_type = data[nal_start] & 0x1Fu;
+            if (nal_type == 1 || nal_type == 5) {
+                out.insert(out.end(), kAnnexBStartCode, kAnnexBStartCode + 4);
+                out.insert(out.end(), data + nal_start, data + nal_end);
+            }
+        }
+        i = nal_end;
+    }
+}
+
 } // namespace
 #endif // __SWITCH2__
 
@@ -416,6 +454,8 @@ int FFmpegVideoDecoder::setup(int video_format, int width, int height,
     if ((video_format & VIDEO_FORMAT_MASK_H264) && m_uses_hardware_frames) {
         m_switch2_hw_enabled = true;
         m_switch2_hw_ready = false;
+        m_switch2_use_block_linear = true;
+        m_switch2_tried_block_linear = true;
         m_switch2_codec_config.clear();
         m_switch2_frame_index = 0;
         m_switch2_width = std::max(width, 1920);
@@ -735,6 +775,10 @@ int FFmpegVideoDecoder::submit_decode_unit(uint8_t* indata, int inlen, int64_t p
 }
 
 void FFmpegVideoDecoder::reset_stream() {
+#ifdef __SWITCH2__
+    if (m_switch2_hw_ready)
+        videoDecoderFlush(&m_switch2_decoder);
+#endif
     if (m_decoder_context)
         avcodec_flush_buffers(m_decoder_context);
 }
@@ -907,6 +951,7 @@ void FFmpegVideoDecoder::close_switch2_decoder() {
         m_switch2_hw_ready = false;
     }
     m_switch2_codec_config.clear();
+    m_switch2_vcl_buf.clear();
 }
 
 bool FFmpegVideoDecoder::ensure_switch2_decoder(const uint8_t* data, size_t size) {
@@ -922,19 +967,25 @@ bool FFmpegVideoDecoder::ensure_switch2_decoder(const uint8_t* data, size_t size
             cfg.codec = ViddecCodec_H264;
             cfg.width = static_cast<u32>(m_switch2_width);
             cfg.height = static_cast<u32>(m_switch2_height);
-            cfg.image_count = VIDEO_DECODER_DEFAULT_IMAGES;
+            cfg.image_count = VIDDEC_MAX_IMAGES;
             cfg.frame_rate = static_cast<u32>(m_stream_fps > 0 ? m_stream_fps : 60);
-            cfg.tiling = ViddecTilingMode_PitchLinear;
+            cfg.tiling = m_switch2_use_block_linear
+                ? ViddecTilingMode_BlockLinear
+                : ViddecTilingMode_PitchLinear;
             cfg.codec_config = new_config.data();
             cfg.codec_config_size = new_config.size();
             const Result rc = videoDecoderCreate(&m_switch2_decoder, &cfg);
             if (R_FAILED(rc)) {
+                char hexbuf[32];
+                std::snprintf(hexbuf, sizeof(hexbuf), "0x%x", rc);
+                append_setup_diagnostic(std::string("viddecCreateFail=") + hexbuf);
                 brls::Logger::error("Switch2 viddec: videoDecoderCreate failed 0x{:x}", rc);
                 m_submission.codec_error = -1;
                 return false;
             }
             m_switch2_hw_ready = true;
             m_switch2_codec_config = std::move(new_config);
+            append_setup_diagnostic(m_switch2_use_block_linear ? "viddecCreate=ok(BL,8)" : "viddecCreate=ok(PL,8)");
         }
     }
     return m_switch2_hw_ready;
@@ -945,10 +996,26 @@ int FFmpegVideoDecoder::submit_switch2_decode_unit(const uint8_t* indata, int in
         return m_submission.codec_error < 0 ? m_submission.codec_error : 0;
     }
 
-    Result rc = videoDecoderSubmit(&m_switch2_decoder, indata, static_cast<size_t>(inlen),
-                                   m_switch2_frame_index++ * 16666667LL, false,
+    extract_vcl_nals(indata, static_cast<size_t>(inlen), m_switch2_vcl_buf);
+    if (m_switch2_vcl_buf.empty()) {
+        return 0;
+    }
+
+    // Encode the 32-bit RTP timestamp into nanoseconds (viddec sends microseconds
+    // over IPC and returns timestamp_ns = us * 1000) so DecodedFrameGate receives
+    // the exact RTP timestamp of each decoded picture even across pipeline delay.
+    const s64 submit_ts_ns = (pts != AV_NOPTS_VALUE)
+        ? static_cast<s64>(static_cast<uint32_t>(pts)) * 1000LL
+        : (m_switch2_frame_index * 16666667LL);
+    ++m_switch2_frame_index;
+
+    Result rc = videoDecoderSubmit(&m_switch2_decoder, m_switch2_vcl_buf.data(), m_switch2_vcl_buf.size(),
+                                   submit_ts_ns, false,
                                    1000000000ULL);
     if (R_FAILED(rc)) {
+        char hexbuf[32];
+        std::snprintf(hexbuf, sizeof(hexbuf), "0x%x", rc);
+        append_setup_diagnostic(std::string("viddecSubmitFail=") + hexbuf);
         brls::Logger::error("Switch2 viddec: submit failed 0x{:x}", rc);
         m_submission.codec_error = -1;
         return -1;
@@ -959,11 +1026,14 @@ int FFmpegVideoDecoder::submit_switch2_decode_unit(const uint8_t* indata, int in
     VideoFrame vf {};
     rc = videoDecoderGetFrame(&m_switch2_decoder, &vf, 0);
     if (rc == KERNELRESULT(TimedOut)) {
-        rc = videoDecoderGetFrame(&m_switch2_decoder, &vf, 5000000ULL);
+        const u64 wait_ns = (m_frames_out == 0) ? 25000000ULL : 8000000ULL;
+        rc = videoDecoderGetFrame(&m_switch2_decoder, &vf, wait_ns);
     }
 
     while (R_SUCCEEDED(rc)) {
-        if (vf.width > 0 && vf.height > 0 && vf.planes[0] && vf.planes[1] &&
+        const bool have_planes = (vf.tiling == ViddecTilingMode_BlockLinear) ||
+                                 (vf.planes[0] && vf.planes[1]);
+        if (vf.width > 0 && vf.height > 0 && have_planes &&
             m_frames && m_frames_size > 0) {
             AVFrame* out_frame = m_frames[m_next_frame];
             const int w = static_cast<int>(vf.width);
@@ -982,32 +1052,45 @@ int FFmpegVideoDecoder::submit_switch2_decode_unit(const uint8_t* indata, int in
             }
 
             if (buffer_ok) {
-                for (int r = 0; r < h; ++r) {
-                    std::memcpy(out_frame->data[0] + static_cast<size_t>(r) * out_frame->linesize[0],
-                                vf.planes[0] + static_cast<size_t>(r) * vf.pitches[0],
-                                static_cast<size_t>(w));
-                }
-                for (int r = 0; r < ch; ++r) {
-                    std::memcpy(out_frame->data[1] + static_cast<size_t>(r) * out_frame->linesize[1],
-                                vf.planes[1] + static_cast<size_t>(r) * vf.pitches[1],
-                                static_cast<size_t>(w));
-                }
-                out_frame->pts = pts;
-                out_frame->pkt_dts = pts;
-                out_frame->flags = 0;
-                out_frame->decode_error_flags = 0;
-                out_frame->colorspace = static_cast<AVColorSpace>(m_switch2_colorspace);
-                out_frame->color_range = m_switch2_color_full
-                    ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
-
-                m_current_frame = m_next_frame;
-                m_next_frame = (m_current_frame + 1) % m_frames_size;
-                m_frames_out++;
-                if (m_frame_gate) {
-                    if (m_frame_gate->Publish(out_frame)) ++decoded_frames;
+                bool copy_ok = true;
+                if (vf.tiling == ViddecTilingMode_BlockLinear) {
+                    copy_ok = R_SUCCEEDED(videoDecoderCopyFrame(
+                        &m_switch2_decoder, &vf,
+                        out_frame->data[0], static_cast<size_t>(out_frame->linesize[0]),
+                        out_frame->data[1], static_cast<size_t>(out_frame->linesize[1])));
                 } else {
-                    ++decoded_frames;
-                    AVFrameHolder::instance().push(out_frame);
+                    for (int r = 0; r < h; ++r) {
+                        std::memcpy(out_frame->data[0] + static_cast<size_t>(r) * out_frame->linesize[0],
+                                    vf.planes[0] + static_cast<size_t>(r) * vf.pitches[0],
+                                    static_cast<size_t>(w));
+                    }
+                    for (int r = 0; r < ch; ++r) {
+                        std::memcpy(out_frame->data[1] + static_cast<size_t>(r) * out_frame->linesize[1],
+                                    vf.planes[1] + static_cast<size_t>(r) * vf.pitches[1],
+                                    static_cast<size_t>(w));
+                    }
+                }
+                if (copy_ok) {
+                    const int64_t decoded_pts = (vf.timestamp_ns >= 0)
+                        ? static_cast<int64_t>(static_cast<uint32_t>(vf.timestamp_ns / 1000LL))
+                        : pts;
+                    out_frame->pts = decoded_pts;
+                    out_frame->pkt_dts = decoded_pts;
+                    out_frame->flags = 0;
+                    out_frame->decode_error_flags = 0;
+                    out_frame->colorspace = static_cast<AVColorSpace>(m_switch2_colorspace);
+                    out_frame->color_range = m_switch2_color_full
+                        ? AVCOL_RANGE_JPEG : AVCOL_RANGE_MPEG;
+
+                    m_current_frame = m_next_frame;
+                    m_next_frame = (m_current_frame + 1) % m_frames_size;
+                    m_frames_out++;
+                    if (m_frame_gate) {
+                        if (m_frame_gate->Publish(out_frame)) ++decoded_frames;
+                    } else {
+                        ++decoded_frames;
+                        AVFrameHolder::instance().push(out_frame);
+                    }
                 }
             }
         }
@@ -1016,7 +1099,17 @@ int FFmpegVideoDecoder::submit_switch2_decode_unit(const uint8_t* indata, int in
     }
 
     if (R_FAILED(rc) && rc != KERNELRESULT(TimedOut)) {
+        char hexbuf[32];
+        std::snprintf(hexbuf, sizeof(hexbuf), "0x%x", rc);
+        append_setup_diagnostic(std::string("viddecGetFrameFail=") + hexbuf);
         brls::Logger::error("Switch2 viddec: getFrame failed 0x{:x}", rc);
+        if (!m_switch2_use_block_linear && !m_switch2_tried_block_linear && m_frames_out == 0) {
+            m_switch2_tried_block_linear = true;
+            m_switch2_use_block_linear = true;
+            close_switch2_decoder();
+            append_setup_diagnostic("retry=BlockLinear");
+            return submit_switch2_decode_unit(indata, inlen, pts);
+        }
         m_submission.codec_error = -1;
         return -1;
     }

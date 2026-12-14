@@ -143,6 +143,7 @@ public:
     bool send_keyboard_key(uint16_t keycode, uint16_t scancode, uint16_t modifiers, bool pressed);
     const char* video_decoder_label() const {
         if (decoder_setup_result_ != 0) return "Unavailable";
+        if (video_backend_name_.rfind("GSV1", 0) == 0) return "GSV1";
         return video_backend_name_.rfind("NVDEC", 0) == 0 ? "NVDEC" : "Software";
     }
     int stream_width() const {
